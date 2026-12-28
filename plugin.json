@@ -8,8 +8,7 @@
   "suggestedPrompts": [
     "Run /parallel-lane-dev to split GitHub Issues into isolated worktree lanes",
     "Run /evidence-review-loop on my lane before submitting PR evidence",
-    "Switch hot-reload preview to a parallel lane without restarting agy",
-    "Audit our lane branch with the read-only verifier subagent"
+    "Switch hot-reload preview to a parallel lane without restarting agy"
   ],
   "author": {
     "name": "Starfire"
