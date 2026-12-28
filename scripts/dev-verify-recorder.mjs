@@ -9,18 +9,26 @@ import {
   syncLaneVerifyReceipt,
   writeGateStateAtomic
 } from "./gate-state.mjs";
-import { findLaneByWorktree } from "./lane-guard.mjs";
+import { findLaneByWorktree, getGitContext, readLaneManifest } from "./lane-guard.mjs";
 
 const MASKED_OR_SPOOFED_PATTERN = /(?:^\s*#|\|\|\s*true\b|;\s*true\b)/i;
+const GENUINE_VERIFY_SEGMENT =
+  /^(?:npm\s+run\s+verify|node\s+(?:[^\s;&|]*\/)?lane-manager\.mjs\s+verify)(?:\s|$)/;
 
 export function isGenuineVerifyCommand(cmd) {
   const trimmed = cmd.trim();
   if (!trimmed || MASKED_OR_SPOOFED_PATTERN.test(trimmed)) {
     return false;
   }
-  // Split compound shell commands by && or ; and ensure at least one segment directly invokes `npm run verify`
+  // Split compound shell commands by && or ; and ensure at least one segment directly invokes
+  // `npm run verify` or `node .../lane-manager.mjs verify`
   const segments = trimmed.split(/\s*(?:&&|;)\s*/);
-  return segments.some((seg) => /^npm\s+run\s+verify(?:\s|$)/.test(seg.trim()));
+  return segments.some((seg) => GENUINE_VERIFY_SEGMENT.test(seg.trim()));
+}
+
+function extractLaneFlagFromVerifyCommand(cmd) {
+  const match = /\blane-manager\.mjs\s+verify\b[^\n;&|]*--lane\s+([^\s;&|"']+)/.exec(cmd);
+  return match ? match[1] : null;
 }
 
 export function indicatesFailureOrIncomplete(payload) {
@@ -42,7 +50,18 @@ export function recordVerifyEvent(payload) {
     return false;
   }
 
-  const gitCtx = resolvePayloadWorktreeContext(payload);
+  let gitCtx = resolvePayloadWorktreeContext(payload);
+  const explicitLaneId = extractLaneFlagFromVerifyCommand(cmd);
+  if (explicitLaneId && gitCtx?.lanesDir) {
+    const targetLane = readLaneManifest(gitCtx.lanesDir, explicitLaneId);
+    if (targetLane?.worktreePath) {
+      const laneGit = getGitContext(targetLane.worktreePath);
+      if (laneGit) {
+        gitCtx = laneGit;
+      }
+    }
+  }
+
   const worktreeRoot = gitCtx?.worktreeRoot ?? null;
   const verifiedAt = new Date().toISOString();
 

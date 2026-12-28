@@ -60,20 +60,23 @@ node kits/evidence-dev-kit/scripts/lane-manager.mjs create \
 node kits/evidence-dev-kit/scripts/lane-manager.mjs create \
   --lane issue-42-search --issue 42 --own "src/search/**,tests/search/**" --link-node-modules
 
-# 3. 查看所有活跃车道、验证回执与当前热重载生效目标
+# 3. 在各自车道完成开发后运行验证并记录 HEAD SHA 验证回执（兼容超 10 秒后台异步任务）
+node kits/evidence-dev-kit/scripts/lane-manager.mjs verify --lane issue-41-auth
+
+# 4. 查看所有活跃车道、验证回执与当前热重载生效目标
 node kits/evidence-dev-kit/scripts/lane-manager.mjs list
 
-# 4. 在各自车道完成开发 + npm run verify + @verifier 审计后，生成/提交 PR 证据
+# 5. 通过 @verifier 独立审计后，生成/提交 PR 证据
 node kits/evidence-dev-kit/scripts/lane-manager.mjs prepare-pr --lane issue-41-auth --issue 41 --submit
 
-# 5. 【可选】开发者明确要求试用某车道效果 -> 零重启无缝切换到该车道热重载
+# 6. 【可选】开发者明确要求试用某车道效果 -> 零重启无缝切换到该车道热重载
 node kits/evidence-dev-kit/scripts/lane-manager.mjs hot-reload use --lane issue-41-auth
 
-# 6. 开发者明确确认合入后：先同步最新 main 并检测/解决冲突
+# 7. 开发者明确确认合入后：先同步最新 main 并检测/解决冲突
 node kits/evidence-dev-kit/scripts/lane-manager.mjs sync-base --lane issue-41-auth
-# 若有冲突：在对应 worktree 中解决冲突、提交，并重新运行 npm run verify
+# 若有冲突：在对应 worktree 中解决冲突、提交，并重新运行 lane-manager.mjs verify --lane issue-41-auth
 
-# 7. 执行已获确认的合并（默认 squash），自动刷新并切回最新 main 热重载 + 清理 worktree
+# 8. 执行已获确认的合并（默认 squash），自动刷新并切回最新 main 热重载 + 清理 worktree
 node kits/evidence-dev-kit/scripts/lane-manager.mjs merge \
   --lane issue-41-auth --confirm-user-approval --cleanup
 # 若走 GitHub PR 合并，追加 --github
