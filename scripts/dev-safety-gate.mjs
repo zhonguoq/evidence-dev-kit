@@ -1,7 +1,18 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  findLaneByWorktree,
+  getGitContext,
+  isPathInside,
+  listLaneManifests,
+  matchesAnyGlob,
+  normalizeRelPath,
+  readLaneManifest,
+  resolveNearestRealpath
+} from "./lane-guard.mjs";
 
 const RM_RECURSIVE_FORCE_PREFIX =
   /\brm\s+(?:(?:-[^\s]*r[^\s]*f[^\s]*|-[^\s]*f[^\s]*r[^\s]*|(?:--recursive|-r)\s+(?:--force|-f)|(?:--force|-f)\s+(?:--recursive|-r))(?:\s+-[^\s]+)*)\s+/i;
@@ -19,8 +30,23 @@ const DANGEROUS_COMMAND_PATTERNS = [
     name: "remote_pipe_shell",
     pattern: /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/i,
     reason: "Blocked piping remote download directly into a shell."
+  },
+  {
+    name: "git_force_push_main",
+    pattern:
+      /\bgit\s+push\b[^\n;&|]*(?:--force\b|--force-with-lease\b|\s-f\b)[^\n;&|]*(?:\b(?:main|master)\b|$)/i,
+    reason: "Blocked force push targeting main/master branch."
+  },
+  {
+    name: "git_force_push_main_rev",
+    pattern:
+      /\bgit\s+push\b[^\n;&|]*\b(?:main|master)\b[^\n;&|]*(?:--force\b|--force-with-lease\b|\s-f\b)/i,
+    reason: "Blocked force push targeting main/master branch."
   }
 ];
+
+const LANE_CHECKOUT_MAIN_PATTERN =
+  /\bgit\s+(?:checkout|switch)\b[^\n;&|]*\s(?:main|master)(?:\s|$|[;&|])/i;
 
 const PROTECTED_WRITE_PATHS = [/(?:^|\/)\.git(?:\/|$)/, /(?:^|\/)\.ssh(?:\/|$)/];
 
@@ -62,6 +88,110 @@ const FILE_EDIT_TOOLS = new Set([
   "multi_replace_file_content"
 ]);
 
+function resolveCallerDir(payload) {
+  const args = payload?.toolCall?.args ?? {};
+  const candidates = [args.Cwd, args.cwd, payload?.cwd, payload?.workspacePath];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
+}
+
+function resolveActiveLane(gitCtx, explicitLaneId = "") {
+  if (!gitCtx?.lanesDir) return null;
+  if (explicitLaneId) {
+    const byEnv = readLaneManifest(gitCtx.lanesDir, explicitLaneId);
+    if (byEnv && byEnv.status === "active") return byEnv;
+  }
+  const byWt = findLaneByWorktree(gitCtx.lanesDir, gitCtx.worktreeRoot);
+  return byWt && byWt.status === "active" ? byWt : null;
+}
+
+function evaluateLaneBoundaries(payload, rawFilePath) {
+  if (!rawFilePath) return null;
+
+  const callerDir = resolveCallerDir(payload);
+  const absTarget = isAbsolute(rawFilePath)
+    ? resolve(rawFilePath)
+    : callerDir
+      ? resolve(callerDir, rawFilePath)
+      : null;
+
+  if (!absTarget) return null;
+
+  const realTarget = resolveNearestRealpath(absTarget);
+
+  // Always allow writes inside the conversation's artifact directory
+  if (payload?.artifactDirectoryPath && isPathInside(payload.artifactDirectoryPath, realTarget)) {
+    return null;
+  }
+
+  const callerGit = callerDir ? getGitContext(callerDir) : null;
+  const callerLane = callerGit ? resolveActiveLane(callerGit, process.env.DEV_LANE_ID || "") : null;
+
+  // 1. Worktree escape & self-lane ownership whitelist
+  if (callerLane && callerLane.worktreePath) {
+    const realWorktree = resolveNearestRealpath(callerLane.worktreePath);
+    if (!isPathInside(realWorktree, realTarget)) {
+      const targetInsideMainRepo =
+        callerGit?.mainRepoRoot && isPathInside(callerGit.mainRepoRoot, realTarget);
+      const targetInsideAnyLane = callerGit?.lanesDir
+        ? listLaneManifests(callerGit.lanesDir).some(
+            (l) => l.worktreePath && isPathInside(l.worktreePath, realTarget)
+          )
+        : false;
+      const isNonRepoTempFile =
+        isPathInside(tmpdir(), realTarget) && !targetInsideMainRepo && !targetInsideAnyLane;
+
+      if (!isNonRepoTempFile) {
+        return {
+          decision: "deny",
+          reason:
+            `[evidence-dev-kit] Blocked worktree escape: active lane "${callerLane.laneId}" ` +
+            `(${callerLane.branch}) may only edit files inside ${realWorktree}, not ${rawFilePath}.`
+        };
+      }
+      return null;
+    }
+
+    const relInLane = normalizeRelPath(relative(realWorktree, realTarget));
+    if (Array.isArray(callerLane.ownedPaths) && callerLane.ownedPaths.length > 0) {
+      if (!matchesAnyGlob(callerLane.ownedPaths, relInLane)) {
+        return {
+          decision: "deny",
+          reason:
+            `[evidence-dev-kit] Blocked edit outside lane "${callerLane.laneId}" ownedPaths ` +
+            `(${callerLane.ownedPaths.join(", ")}): ${relInLane}`
+        };
+      }
+    }
+  }
+
+  // 2. Cross-lane exclusive file ownership lock (even from main repo or open lanes)
+  const targetGit = getGitContext(absTarget) || callerGit;
+  if (targetGit && isPathInside(targetGit.worktreeRoot, realTarget)) {
+    const relInTargetRepo = normalizeRelPath(relative(targetGit.worktreeRoot, realTarget));
+    const currentLane =
+      callerLane || resolveActiveLane(targetGit, process.env.DEV_LANE_ID || "");
+    const activeLanes = listLaneManifests(targetGit.lanesDir).filter((l) => l.status === "active");
+
+    for (const other of activeLanes) {
+      if (currentLane && other.laneId === currentLane.laneId) continue;
+      if (!Array.isArray(other.ownedPaths) || other.ownedPaths.length === 0) continue;
+      if (matchesAnyGlob(other.ownedPaths, relInTargetRepo)) {
+        return {
+          decision: "deny",
+          reason:
+            `[evidence-dev-kit] Blocked edit to "${relInTargetRepo}": file is exclusively owned ` +
+            `by active lane "${other.laneId}" (branch: ${other.branch}, ownedPaths: ${other.ownedPaths.join(", ")}).`
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 export function evaluatePreToolUse(payload) {
   const toolName = String(payload?.toolCall?.name ?? "");
   const args = payload?.toolCall?.args ?? {};
@@ -79,6 +209,21 @@ export function evaluatePreToolUse(payload) {
         return { decision: "deny", reason: `[evidence-dev-kit] ${rule.reason}` };
       }
     }
+
+    const callerDir = resolveCallerDir(payload);
+    if (callerDir && LANE_CHECKOUT_MAIN_PATTERN.test(cmd)) {
+      const callerGit = getGitContext(callerDir);
+      const callerLane = callerGit ? resolveActiveLane(callerGit, process.env.DEV_LANE_ID || "") : null;
+      if (callerLane) {
+        return {
+          decision: "deny",
+          reason:
+            `[evidence-dev-kit] Blocked switching to main/master inside active lane worktree ` +
+            `"${callerLane.laneId}". Use \`lane-manager.mjs\` to sync or merge lanes.`
+        };
+      }
+    }
+
     return { decision: "allow" };
   }
 
@@ -91,6 +236,11 @@ export function evaluatePreToolUse(payload) {
           reason: `[evidence-dev-kit] Blocked direct modification of protected path: ${filePath}`
         };
       }
+    }
+
+    const laneDecision = evaluateLaneBoundaries(payload, filePath);
+    if (laneDecision) {
+      return laneDecision;
     }
 
     if (SENSITIVE_CONFIG_FILES.test(filePath)) {

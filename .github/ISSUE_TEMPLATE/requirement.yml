@@ -1,0 +1,27 @@
+name: Requirement / Task
+description: Track a requirement or bug fix for parallel lane execution
+labels: [requirement]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Goal & Context
+      description: Explain the desired behavior and reference relevant sections of docs/SPEC.md.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Observable Acceptance Criteria
+      placeholder: |
+        - [ ] Criterion 1 (verifiable via automated test or runtime check)
+        - [ ] Criterion 2
+    validations:
+      required: true
+  - type: input
+    id: owned_paths
+    attributes:
+      label: Suggested Owned Paths (for parallel lane isolation)
+      placeholder: scripts/**,tests/**
+    validations:
+      required: false

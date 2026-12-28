@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  getGateStatePath,
+  readGateState,
+  resolvePayloadWorktreeContext,
+  writeGateStateAtomic
+} from "./gate-state.mjs";
+import { findLaneByWorktree } from "./lane-guard.mjs";
 
 const TRACKED_PATH_PATTERN = /(?:^|\/)(?:src|plugins|kits|tests|scripts)\//;
 
-export function getGateStatePath(payload) {
-  const artifactDir = payload?.artifactDirectoryPath;
-  if (!artifactDir || typeof artifactDir !== "string") {
-    return null;
-  }
-  return join(artifactDir, "scratch", ".evidence_dev_gate.json");
-}
+export { getGateStatePath };
 
 export function recordEditEvent(payload) {
   if (payload?.error) return false;
@@ -21,18 +22,13 @@ export function recordEditEvent(payload) {
     return false;
   }
 
-  const statePath = getGateStatePath(payload);
+  const gitCtx = resolvePayloadWorktreeContext(payload, targetPath);
+  const worktreeRoot = gitCtx?.worktreeRoot ?? null;
+  const statePath = getGateStatePath(payload, { worktreeRoot });
   if (!statePath) return false;
 
-  mkdirSync(dirname(statePath), { recursive: true });
-  let state = { dirty: false, modifiedFiles: [], lastVerifiedAt: null, lastVerifiedCommand: null };
-  if (existsSync(statePath)) {
-    try {
-      state = JSON.parse(readFileSync(statePath, "utf8"));
-    } catch {
-      // Reset malformed state
-    }
-  }
+  const state = readGateState(statePath);
+  const lane = gitCtx ? findLaneByWorktree(gitCtx.lanesDir, gitCtx.worktreeRoot) : null;
 
   const files = new Set(Array.isArray(state.modifiedFiles) ? state.modifiedFiles : []);
   files.add(targetPath);
@@ -40,12 +36,15 @@ export function recordEditEvent(payload) {
   const nextState = {
     ...state,
     conversationId: payload?.conversationId ?? state.conversationId ?? null,
+    worktreeRoot,
+    laneId: lane?.laneId ?? state.laneId ?? null,
+    branch: gitCtx?.branch ?? state.branch ?? null,
     dirty: true,
     modifiedFiles: Array.from(files),
     lastEditedAt: new Date().toISOString()
   };
 
-  writeFileSync(statePath, JSON.stringify(nextState, null, 2), "utf8");
+  writeGateStateAtomic(statePath, nextState);
   return true;
 }
 

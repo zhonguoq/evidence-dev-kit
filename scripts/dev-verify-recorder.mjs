@@ -1,8 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getGateStatePath } from "./dev-change-tracker.mjs";
+import {
+  getGateStatePath,
+  readGateState,
+  resolvePayloadWorktreeContext,
+  syncLaneVerifyReceipt,
+  writeGateStateAtomic
+} from "./gate-state.mjs";
+import { findLaneByWorktree } from "./lane-guard.mjs";
 
 const MASKED_OR_SPOOFED_PATTERN = /(?:^\s*#|\|\|\s*true\b|;\s*true\b)/i;
 
@@ -35,29 +42,38 @@ export function recordVerifyEvent(payload) {
     return false;
   }
 
-  const statePath = getGateStatePath(payload);
-  if (!statePath) return false;
+  const gitCtx = resolvePayloadWorktreeContext(payload);
+  const worktreeRoot = gitCtx?.worktreeRoot ?? null;
+  const verifiedAt = new Date().toISOString();
 
-  mkdirSync(dirname(statePath), { recursive: true });
-  let state = { dirty: false, modifiedFiles: [], lastVerifiedAt: null, lastVerifiedCommand: null };
-  if (existsSync(statePath)) {
-    try {
-      state = JSON.parse(readFileSync(statePath, "utf8"));
-    } catch {
-      // Reset malformed state
-    }
+  if (gitCtx) {
+    syncLaneVerifyReceipt(gitCtx, {
+      command: cmd,
+      verifiedAt,
+      conversationId: payload?.conversationId ?? null
+    });
   }
+
+  const statePath = getGateStatePath(payload, { worktreeRoot });
+  if (!statePath) return Boolean(gitCtx);
+
+  const state = readGateState(statePath);
+  const lane = gitCtx ? findLaneByWorktree(gitCtx.lanesDir, gitCtx.worktreeRoot) : null;
 
   const nextState = {
     ...state,
     conversationId: payload?.conversationId ?? state.conversationId ?? null,
+    worktreeRoot,
+    laneId: lane?.laneId ?? state.laneId ?? null,
+    branch: gitCtx?.branch ?? state.branch ?? null,
     dirty: false,
     modifiedFiles: [],
-    lastVerifiedAt: new Date().toISOString(),
-    lastVerifiedCommand: cmd
+    lastVerifiedAt: verifiedAt,
+    lastVerifiedCommand: cmd,
+    verifiedHeadSha: gitCtx?.headSha ?? null
   };
 
-  writeFileSync(statePath, JSON.stringify(nextState, null, 2), "utf8");
+  writeGateStateAtomic(statePath, nextState);
   return true;
 }
 

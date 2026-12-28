@@ -25,8 +25,8 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Run zero-dependency self-tests
-        run: npm test
+      - name: Run zero-dependency self-verification
+        run: npm run verify
 
       - name: Package clean plugin zip (Node 22)
         if: matrix.node-version == '22'
@@ -34,7 +34,7 @@ jobs:
           mkdir -p dist-release
           VER=$(node -p "require('./plugin.json').version")
           zip -rq "dist-release/evidence-dev-kit-v${VER}.zip" . \
-            -x '.git' '.git/*' '.github/*' 'tests/*' '.gitignore' 'package.json' 'dist-release/*' 'node_modules/*'
+            -x '.agents' '.agents/*' '.git' '.git/*' '.github/*' 'docs' 'docs/*' 'tests/*' '.gitignore' 'package.json' 'dist-release/*' 'node_modules/*'
 
       - name: Upload bundle zip artifact
         if: matrix.node-version == '22'

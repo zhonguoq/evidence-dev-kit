@@ -14,30 +14,78 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadHotReloadConfig } from "./hot-reload-config.mjs";
+import { atomicWriteFile, atomicWriteJson, getGitContext } from "./lane-guard.mjs";
 
 const KIT_SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROXY_TEMPLATE_PATH = resolve(KIT_SCRIPTS_DIR, "hot-reload-proxy.mjs");
 
-/**
- * Prepares an isolated zero-restart dev consumer workspace outside the repo
- * using real synced files (zero symlinks) registered via `.agents/plugins.json`.
- * Preserves any non-target `mcpServers` entries present in the plugin's `mcp_config.json`.
- */
-export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot, configPath } = {}) {
-  const config = loadHotReloadConfig(repoRoot, configPath);
-  const effectiveSandboxRoot =
+export const ACTIVE_TARGET_FILENAME = ".dev-active-target.json";
+export const HOT_RELOAD_STATE_MD = ".dev-hot-reload-state.md";
+export const BUILD_STATUS_FILENAME = ".dev-build-status.json";
+
+export function resolveSandboxRoot(config, sandboxRoot) {
+  const effective =
     sandboxRoot ||
     process.env[config.sandboxEnvVar] ||
     join(realpathSync(tmpdir()), config.sandboxName);
+  mkdirSync(resolve(effective), { recursive: true });
+  return realpathSync(resolve(effective));
+}
 
-  mkdirSync(resolve(effectiveSandboxRoot), { recursive: true });
-  const absSandboxRoot = realpathSync(resolve(effectiveSandboxRoot));
+export function renderHotReloadStateMarkdown(target) {
+  const shortSha = target.headSha ? target.headSha.slice(0, 7) : "unknown";
+  const modeBadge =
+    target.mode === "lane"
+      ? `LANE PREVIEW (\`${target.laneId}\`)`
+      : "MAIN (Default — merged changes only)";
+
+  return [
+    "# Active Hot-Reload Target",
+    "",
+    `- **Mode**: ${modeBadge}`,
+    `- **Branch**: \`${target.branch || "unknown"}\``,
+    `- **Commit**: \`${shortSha}\``,
+    ...(target.issueNumber ? [`- **Issue**: #${target.issueNumber}`] : []),
+    `- **Repo / Worktree**: \`${target.repoRoot}\``,
+    `- **MCP Target**: \`${target.targetScript}\``,
+    `- **Switch Seq**: ${target.switchSeq ?? 1}`,
+    `- **Switched At**: ${target.switchedAt || new Date().toISOString()}`,
+    ...(target.reason ? [`- **Reason**: ${target.reason}`] : []),
+    ""
+  ].join("\n");
+}
+
+/**
+ * Prepares or updates an isolated zero-restart dev consumer workspace outside the repo
+ * using real synced files (zero symlinks) registered via `.agents/plugins.json`.
+ * Preserves any non-target `mcpServers` entries present in the plugin's `mcp_config.json`.
+ *
+ * Supports pointer-based hot switching (`activeTarget`) so a single persistent `agy` session
+ * defaults to `main`, can switch seamlessly to preview a worktree lane, and switches back to
+ * latest `main` after merge without restarting `agy`.
+ */
+export function prepareHotReloadSandbox({
+  repoRoot = process.cwd(),
+  sandboxRoot,
+  configPath,
+  activeTarget = null
+} = {}) {
+  const primaryConfig = loadHotReloadConfig(repoRoot, configPath);
+  const sourceRepoRoot = activeTarget?.repoRoot ? resolve(activeTarget.repoRoot) : primaryConfig.repoRoot;
+  const sourceConfig =
+    sourceRepoRoot === primaryConfig.repoRoot
+      ? primaryConfig
+      : loadHotReloadConfig(sourceRepoRoot, configPath);
+
+  const absSandboxRoot = resolveSandboxRoot(primaryConfig, sandboxRoot);
   const consumerWorkspace = join(absSandboxRoot, "consumer-workspace");
   const devPluginsContainer = join(consumerWorkspace, "dev-plugins");
-  const pluginDir = join(devPluginsContainer, config.pluginName);
+  const pluginDir = join(devPluginsContainer, primaryConfig.pluginName);
   const pluginScriptsDir = join(pluginDir, "scripts");
   const agentsDir = join(consumerWorkspace, ".agents");
-  const statusFile = join(absSandboxRoot, ".dev-build-status.json");
+  const statusFile = join(absSandboxRoot, BUILD_STATUS_FILENAME);
+  const activeTargetFile = join(absSandboxRoot, ACTIVE_TARGET_FILENAME);
+  const stateBannerPath = join(consumerWorkspace, HOT_RELOAD_STATE_MD);
   const pluginDataDir = join(absSandboxRoot, "plugin-data");
 
   mkdirSync(consumerWorkspace, { recursive: true });
@@ -53,12 +101,12 @@ export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot,
     execFileSync("git", ["init", "-q"], { cwd: consumerWorkspace });
   }
 
-  // Copy real plugin files (zero symlinks) cleanly
+  // Copy real plugin files (zero symlinks) cleanly from the currently active source repo/worktree
   rmSync(pluginDir, { recursive: true, force: true });
   mkdirSync(devPluginsContainer, { recursive: true });
-  cpSync(config.pluginDirAbs, pluginDir, { recursive: true, force: true, dereference: true });
+  cpSync(sourceConfig.pluginDirAbs, pluginDir, { recursive: true, force: true, dereference: true });
 
-  // Copy generalized hot-reload proxy script into plugin scripts/dev-mcp-proxy.mjs
+  // Copy standalone hot-reload proxy script into plugin scripts/dev-mcp-proxy.mjs
   mkdirSync(pluginScriptsDir, { recursive: true });
   const installedProxyPath = join(pluginScriptsDir, "dev-mcp-proxy.mjs");
   cpSync(PROXY_TEMPLATE_PATH, installedProxyPath, { force: true });
@@ -85,25 +133,27 @@ export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot,
   }
 
   const priorServerEnv =
-    existingMcpConfig.mcpServers[config.mcpServerKey]?.env &&
-    typeof existingMcpConfig.mcpServers[config.mcpServerKey].env === "object" &&
-    !Array.isArray(existingMcpConfig.mcpServers[config.mcpServerKey].env)
-      ? existingMcpConfig.mcpServers[config.mcpServerKey].env
+    existingMcpConfig.mcpServers[primaryConfig.mcpServerKey]?.env &&
+    typeof existingMcpConfig.mcpServers[primaryConfig.mcpServerKey].env === "object" &&
+    !Array.isArray(existingMcpConfig.mcpServers[primaryConfig.mcpServerKey].env)
+      ? existingMcpConfig.mcpServers[primaryConfig.mcpServerKey].env
       : {};
 
-  existingMcpConfig.mcpServers[config.mcpServerKey] = {
+  existingMcpConfig.mcpServers[primaryConfig.mcpServerKey] = {
     command: "node",
     args: [
       "${PLUGIN_ROOT}/scripts/dev-mcp-proxy.mjs",
+      "--target-pointer",
+      activeTargetFile,
       "--target",
-      config.mcpTargetAbs,
+      sourceConfig.mcpTargetAbs,
       "--status-file",
       statusFile
     ],
     env: {
       ...priorServerEnv,
-      ...config.mcpEnv,
-      [config.dataDirEnvVar]: pluginDataDir
+      ...sourceConfig.mcpEnv,
+      [primaryConfig.dataDirEnvVar]: pluginDataDir
     }
   };
 
@@ -113,18 +163,57 @@ export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot,
     entries: [
       {
         path: "dev-plugins",
-        include_only: [config.pluginName]
+        include_only: [primaryConfig.pluginName]
       }
     ]
   };
   writeFileSync(join(agentsDir, "plugins.json"), `${JSON.stringify(pluginsJson, null, 2)}\n`, "utf8");
 
-  if (!existsSync(statusFile)) {
-    writeFileSync(
+  let effectiveTarget = activeTarget;
+  if (!effectiveTarget && !existsSync(activeTargetFile)) {
+    const gitCtx = getGitContext(sourceConfig.repoRoot);
+    effectiveTarget = {
+      version: 1,
+      mode: "main",
+      laneId: null,
+      issueNumber: null,
+      branch: gitCtx?.branch || "main",
+      headSha: gitCtx?.headSha || null,
+      repoRoot: sourceConfig.repoRoot,
+      pluginDir: sourceConfig.pluginDirAbs,
+      targetScript: sourceConfig.mcpTargetAbs,
       statusFile,
-      `${JSON.stringify({ ok: true, buildId: 0, builtAt: new Date().toISOString() }, null, 2)}\n`,
-      "utf8"
-    );
+      switchSeq: 1,
+      previousTarget: null,
+      switchedAt: new Date().toISOString(),
+      reason: "Initialized default hot-reload target on main"
+    };
+  }
+
+  if (effectiveTarget) {
+    const normalizedTarget = {
+      ...effectiveTarget,
+      version: 1,
+      repoRoot: sourceConfig.repoRoot,
+      pluginDir: sourceConfig.pluginDirAbs,
+      targetScript: sourceConfig.mcpTargetAbs,
+      statusFile
+    };
+    atomicWriteJson(activeTargetFile, normalizedTarget);
+    atomicWriteFile(stateBannerPath, renderHotReloadStateMarkdown(normalizedTarget));
+    effectiveTarget = normalizedTarget;
+  }
+
+  if (!existsSync(statusFile)) {
+    atomicWriteJson(statusFile, {
+      ok: true,
+      buildId: 0,
+      builtAt: new Date().toISOString(),
+      mode: effectiveTarget?.mode || "main",
+      laneId: effectiveTarget?.laneId || null,
+      branch: effectiveTarget?.branch || null,
+      headSha: effectiveTarget?.headSha || null
+    });
   }
 
   const workspaceReadme = join(consumerWorkspace, "README.md");
@@ -132,12 +221,14 @@ export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot,
     writeFileSync(
       workspaceReadme,
       [
-        `# ${config.pluginName} Dev Consumer Sandbox`,
+        `# ${primaryConfig.pluginName} Dev Consumer Sandbox`,
         "",
-        `This isolated temporary workspace loads \`${config.pluginName}\` in **Zero-Restart Hot-Reload Mode**`,
+        `This isolated temporary workspace loads \`${primaryConfig.pluginName}\` in **Zero-Restart Hot-Reload Mode**`,
         "via `.agents/plugins.json` using real synced files (zero symlinks).",
-        "Edits made in your development repository rebuild automatically and take effect on your",
-        "next prompt or tool call without restarting `agy`.",
+        "",
+        "- **Default target**: Only changes merged to `main` take effect automatically.",
+        "- **Preview a parallel lane**: Run `lane-manager.mjs hot-reload use --lane <id>` to switch seamlessly without restarting `agy`.",
+        "- **After merge**: Confirming merge automatically switches hot-reload back to latest `main` and notifies the active session.",
         ""
       ].join("\n"),
       "utf8"
@@ -145,12 +236,15 @@ export function prepareHotReloadSandbox({ repoRoot = process.cwd(), sandboxRoot,
   }
 
   return {
-    pluginName: config.pluginName,
+    pluginName: primaryConfig.pluginName,
     sandboxRoot: absSandboxRoot,
     consumerWorkspace,
     pluginDir,
     statusFile,
-    pluginDataDir
+    activeTargetFile,
+    stateBannerPath,
+    pluginDataDir,
+    activeTarget: effectiveTarget
   };
 }
 

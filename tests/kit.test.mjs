@@ -17,6 +17,17 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadHotReloadConfig } from "../scripts/hot-reload-config.mjs";
 import { prepareHotReloadSandbox } from "../scripts/hot-reload-sandbox.mjs";
+import { getHotReloadStatus, switchHotReloadTarget } from "../scripts/hot-reload-target.mjs";
+import { matchGlob, patternsOverlap } from "../scripts/lane-guard.mjs";
+import {
+  checkOverlap,
+  createLane,
+  listLanes,
+  mergeLane,
+  preparePr,
+  removeLane,
+  syncBase
+} from "../scripts/lane-manager.mjs";
 
 const KIT_DIR = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const SAFETY_GATE = resolve(KIT_DIR, "scripts/dev-safety-gate.mjs");
@@ -111,9 +122,15 @@ function createJsonRpcStdioClient(scriptPath, args) {
     }
     if (msg.method) {
       notifications.push(msg);
-      const matching = notificationWaiters.filter((w) => w.method === msg.method);
-      notificationWaiters = notificationWaiters.filter((w) => w.method !== msg.method);
-      for (const w of matching) w.resolve(msg);
+      const remaining = [];
+      for (const w of notificationWaiters) {
+        if (w.predicate(msg)) {
+          w.resolve(msg);
+        } else {
+          remaining.push(w);
+        }
+      }
+      notificationWaiters = remaining;
     }
   });
 
@@ -139,14 +156,18 @@ function createJsonRpcStdioClient(scriptPath, args) {
   }
 
   function waitForNotification(method, timeoutMs = 4000) {
-    const existing = notifications.find((n) => n.method === method);
+    return waitForMatchingNotification((n) => n.method === method, timeoutMs, method);
+  }
+
+  function waitForMatchingNotification(predicate, timeoutMs = 4000, label = "matching notification") {
+    const existing = notifications.find(predicate);
     if (existing) return Promise.resolve(existing);
     return new Promise((res, rej) => {
       const timer = setTimeout(() => {
-        rej(new Error(`Timed out waiting for notification ${method}`));
+        rej(new Error(`Timed out waiting for notification: ${label}`));
       }, timeoutMs);
       notificationWaiters.push({
-        method,
+        predicate,
         resolve: (msg) => {
           clearTimeout(timer);
           res(msg);
@@ -170,17 +191,19 @@ function createJsonRpcStdioClient(scriptPath, args) {
     });
   }
 
-  return { request, notify, waitForNotification, close };
+  return { request, notify, waitForNotification, waitForMatchingNotification, notifications, close };
 }
 
 test("manifest, components, and optional `agy plugin validate --strict` pass", () => {
   const manifest = JSON.parse(readFileSync(resolve(KIT_DIR, "plugin.json"), "utf8"));
   assert.equal(manifest.name, "evidence-dev-kit");
+  assert.equal(manifest.version, "2.0.0");
   assert.equal(manifest.license, "MIT");
   assert.ok(existsSync(resolve(KIT_DIR, "hooks.json")));
   assert.ok(existsSync(resolve(KIT_DIR, "rules/AGENTS.md")));
   assert.ok(existsSync(resolve(KIT_DIR, "agents/verifier.md")));
   assert.ok(existsSync(resolve(KIT_DIR, "skills/evidence-review-loop/SKILL.md")));
+  assert.ok(existsSync(resolve(KIT_DIR, "skills/parallel-lane-dev/SKILL.md")));
 
   const agyCheck = spawnSync("agy", ["--version"], { encoding: "utf8" });
   if (agyCheck.status === 0) {
@@ -190,7 +213,7 @@ test("manifest, components, and optional `agy plugin validate --strict` pass", (
     const report = JSON.parse(stdout);
     assert.equal(report.name, "evidence-dev-kit");
     assert.deepEqual(report.findings, []);
-    assert.equal(report.components.skills, 1);
+    assert.equal(report.components.skills, 2);
     assert.equal(report.components.agents, 1);
     assert.equal(report.components.rules, 1);
     assert.equal(report.components.hooks, 3);
@@ -343,9 +366,21 @@ test("bootstrap-dev-repo scaffolds clean plugin harness without copying repo met
     assert.ok(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-proxy.mjs")));
     assert.ok(existsSync(join(newRepo, "dev-hot-reload.json")));
     assert.ok(existsSync(join(newRepo, "docs/SPEC.md")));
-    assert.ok(existsSync(join(newRepo, "docs/RTM.md")));
+    assert.ok(existsSync(join(newRepo, ".github/ISSUE_TEMPLATE/requirement.yml")));
+    assert.ok(existsSync(join(newRepo, ".github/PULL_REQUEST_TEMPLATE.md")));
+    assert.equal(existsSync(join(newRepo, "docs/RTM.md")), false);
 
-    for (const excluded of [".git", ".github", ".gitignore", "tests", "package.json", "node_modules", "dist-release"]) {
+    for (const excluded of [
+      ".agents",
+      ".git",
+      ".github",
+      ".gitignore",
+      "docs",
+      "tests",
+      "package.json",
+      "node_modules",
+      "dist-release"
+    ]) {
       assert.equal(
         existsSync(join(newRepo, "kits/evidence-dev-kit", excluded)),
         false,
@@ -537,4 +572,516 @@ test("hot-reload-proxy swaps workers, emits tools/list_changed, and surfaces bui
     await client.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function initTestGitRepo(repoDir) {
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: repoDir, stdio: "ignore" });
+}
+
+function commitAll(dir, message) {
+  execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", message], { cwd: dir, stdio: "ignore" });
+}
+
+test("lane-guard glob matching and static overlap detection work accurately", () => {
+  assert.equal(matchGlob("src/auth/**", "src/auth/login.ts"), true);
+  assert.equal(matchGlob("src/auth/**", "src/auth/oauth/google.ts"), true);
+  assert.equal(matchGlob("src/auth/**", "src/search/query.ts"), false);
+  assert.equal(matchGlob("**/*.test.mjs", "kit.test.mjs"), true);
+  assert.equal(matchGlob("**/*.test.mjs", "tests/unit/a.test.mjs"), true);
+  assert.equal(matchGlob("src/*.ts", "src/index.ts"), true);
+  assert.equal(matchGlob("src/*.ts", "src/sub/index.ts"), false);
+
+  assert.equal(patternsOverlap("src/auth/**", "src/search/**"), false);
+  assert.equal(patternsOverlap("src/*.ts", "src/*.md"), false);
+  assert.equal(patternsOverlap("src/**", "src/auth/**"), true);
+  assert.equal(patternsOverlap("src/auth/**", "src/auth/login.ts"), true);
+  assert.equal(patternsOverlap("src/auth/login.ts", "src/auth/logout.ts"), false);
+});
+
+test("parallel worktree lanes enforce PreToolUse worktree escape, ownership lease, cross-lane lock, and git guards", async () => {
+  const base = mkdtempSync(join(tmpdir(), "edk-lanes-guard-"));
+  const repoRoot = join(base, "repo");
+  const wtRoot = join(base, "worktrees");
+
+  try {
+    initTestGitRepo(repoRoot);
+    mkdirSync(join(repoRoot, "src/auth"), { recursive: true });
+    mkdirSync(join(repoRoot, "src/search"), { recursive: true });
+    mkdirSync(join(repoRoot, "src/shared"), { recursive: true });
+    writeFileSync(join(repoRoot, "src/auth/login.ts"), "export const a = 1;\n");
+    writeFileSync(join(repoRoot, "src/search/query.ts"), "export const s = 1;\n");
+    writeFileSync(join(repoRoot, "src/shared/util.ts"), "export const u = 1;\n");
+    commitAll(repoRoot, "initial commit");
+
+    const laneA = createLane({
+      repoRoot,
+      laneId: "issue-41-auth",
+      issueNumber: 41,
+      ownedPaths: ["src/auth/**", "tests/auth/**"],
+      worktreeRoot: wtRoot
+    });
+    const laneB = createLane({
+      repoRoot,
+      laneId: "issue-42-search",
+      issueNumber: 42,
+      ownedPaths: ["src/search/**"],
+      worktreeRoot: wtRoot
+    });
+
+    assert.notEqual(laneA.worktreePath, laneB.worktreePath);
+    assert.equal(laneA.branch, "lane/issue-41-auth");
+    assert.equal(laneB.branch, "lane/issue-42-search");
+
+    // Overlapping lane creation must be rejected
+    assert.throws(
+      () =>
+        createLane({
+          repoRoot,
+          laneId: "issue-43-conflict",
+          ownedPaths: ["src/auth/login.ts"],
+          worktreeRoot: wtRoot
+        }),
+      /Owned path overlap detected/
+    );
+    assert.equal(checkOverlap({ repoRoot, ownedPaths: ["src/auth/login.ts"] }).ok, false);
+    assert.equal(checkOverlap({ repoRoot, ownedPaths: ["src/billing/**"] }).ok, true);
+
+    // Allowed edit inside laneA ownedPaths
+    assert.equal(
+      runHook(SAFETY_GATE, {
+        cwd: laneA.worktreePath,
+        toolCall: { name: "edit_file", args: { Path: join(laneA.worktreePath, "src/auth/login.ts") } }
+      }).decision,
+      "allow"
+    );
+
+    // Blocked edit outside laneA ownedPaths
+    const outOfScope = runHook(SAFETY_GATE, {
+      cwd: laneA.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(laneA.worktreePath, "src/shared/util.ts") } }
+    });
+    assert.equal(outOfScope.decision, "deny");
+    assert.match(outOfScope.reason, /ownedPaths/);
+
+    // Blocked worktree escape into main repo
+    const escapeMain = runHook(SAFETY_GATE, {
+      cwd: laneA.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(repoRoot, "src/auth/login.ts") } }
+    });
+    assert.equal(escapeMain.decision, "deny");
+    assert.match(escapeMain.reason, /worktree escape/i);
+
+    // Blocked worktree escape into laneB worktree
+    const escapeLaneB = runHook(SAFETY_GATE, {
+      cwd: laneA.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(laneB.worktreePath, "src/search/query.ts") } }
+    });
+    assert.equal(escapeLaneB.decision, "deny");
+    assert.match(escapeLaneB.reason, /worktree escape/i);
+
+    // Blocked symlink escape pointing outside laneA into main repo
+    symlinkSync(join(repoRoot, "src/auth/login.ts"), join(laneA.worktreePath, "src/auth/evil-link.ts"));
+    const escapeSymlink = runHook(SAFETY_GATE, {
+      cwd: laneA.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(laneA.worktreePath, "src/auth/evil-link.ts") } }
+    });
+    assert.equal(escapeSymlink.decision, "deny");
+    assert.match(escapeSymlink.reason, /worktree escape/i);
+
+    // Blocked cross-lane lock from main repo targeting file owned by active laneA
+    const crossLane = runHook(SAFETY_GATE, {
+      cwd: repoRoot,
+      toolCall: { name: "edit_file", args: { Path: join(repoRoot, "src/auth/login.ts") } }
+    });
+    assert.equal(crossLane.decision, "deny");
+    assert.match(crossLane.reason, /exclusively owned by active lane "issue-41-auth"/);
+
+    // Blocked git checkout main inside active lane worktree + force push main
+    assert.equal(
+      runHook(SAFETY_GATE, {
+        cwd: laneA.worktreePath,
+        toolCall: { name: "run_command", args: { CommandLine: "git checkout main" } }
+      }).decision,
+      "deny"
+    );
+    assert.equal(
+      runHook(SAFETY_GATE, {
+        cwd: laneA.worktreePath,
+        toolCall: { name: "run_command", args: { CommandLine: "git push --force origin main" } }
+      }).decision,
+      "deny"
+    );
+
+    await removeLane({ repoRoot, laneId: "issue-41-auth", force: true });
+    await removeLane({ repoRoot, laneId: "issue-42-search", force: true });
+    assert.equal(listLanes({ repoRoot }).lanes.length, 0);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("multi-worktree Hook gate isolates dirty state per worktree and syncs lane HEAD verify receipts", async () => {
+  const base = mkdtempSync(join(tmpdir(), "edk-gate-multi-"));
+  const repoRoot = join(base, "repo");
+  const wtRoot = join(base, "worktrees");
+  const artifactDir = join(base, "artifacts");
+
+  try {
+    initTestGitRepo(repoRoot);
+    mkdirSync(join(repoRoot, "src"), { recursive: true });
+    writeFileSync(join(repoRoot, "src/a.ts"), "export const a = 1;\n");
+    writeFileSync(join(repoRoot, "src/b.ts"), "export const b = 1;\n");
+    commitAll(repoRoot, "initial commit");
+
+    const laneA = createLane({ repoRoot, laneId: "lane-a", ownedPaths: ["src/a.ts"], worktreeRoot: wtRoot });
+    const laneB = createLane({ repoRoot, laneId: "lane-b", ownedPaths: ["src/b.ts"], worktreeRoot: wtRoot });
+
+    // Edit in both worktrees within the same coordinator conversation
+    runHook(CHANGE_TRACKER, {
+      conversationId: "coord-1",
+      artifactDirectoryPath: artifactDir,
+      cwd: laneA.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(laneA.worktreePath, "src/a.ts") } }
+    });
+    runHook(CHANGE_TRACKER, {
+      conversationId: "coord-1",
+      artifactDirectoryPath: artifactDir,
+      cwd: laneB.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(laneB.worktreePath, "src/b.ts") } }
+    });
+
+    // Verify ONLY in laneA
+    runHook(VERIFY_RECORDER, {
+      conversationId: "coord-1",
+      artifactDirectoryPath: artifactDir,
+      cwd: laneA.worktreePath,
+      result: "Command exited with code 0.",
+      toolCall: { name: "run_command", args: { CommandLine: "npm run verify", Cwd: laneA.worktreePath } }
+    });
+
+    // LaneA is verified, LaneB is STILL dirty -> Stop gate must continue mentioning lane-b only
+    const afterA = runHook(STOP_GATE, {
+      conversationId: "coord-1",
+      artifactDirectoryPath: artifactDir,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false
+    });
+    assert.equal(afterA.decision, "continue");
+    assert.match(afterA.reason, /lane:lane-b/);
+    assert.doesNotMatch(afterA.reason, /lane:lane-a/);
+
+    const listed = listLanes({ repoRoot });
+    const statusA = listed.lanes.find((l) => l.laneId === "lane-a");
+    const statusB = listed.lanes.find((l) => l.laneId === "lane-b");
+    assert.equal(statusA.verifiedForCurrentHead, true);
+    assert.equal(statusB.verifiedForCurrentHead, false);
+
+    // Now verify in laneB -> Stop gate allows finishing
+    runHook(VERIFY_RECORDER, {
+      conversationId: "coord-1",
+      artifactDirectoryPath: artifactDir,
+      cwd: laneB.worktreePath,
+      result: "Command exited with code 0.",
+      toolCall: { name: "run_command", args: { CommandLine: "npm run verify", Cwd: laneB.worktreePath } }
+    });
+    assert.deepEqual(
+      runHook(STOP_GATE, {
+        conversationId: "coord-1",
+        artifactDirectoryPath: artifactDir,
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false
+      }),
+      {}
+    );
+
+    await removeLane({ repoRoot, laneId: "lane-a", force: true });
+    await removeLane({ repoRoot, laneId: "lane-b", force: true });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("main-default hot-reload ignores unmerged lanes, switches seamlessly to lane preview with MCP notice, and switches back to latest main after user-confirmed merge", async () => {
+  const base = mkdtempSync(join(tmpdir(), "edk-switch-hr-"));
+  const repoRoot = join(base, "repo");
+  const wtRoot = join(base, "worktrees");
+  const sandboxRoot = join(base, "sandbox");
+  const artifactDir = join(base, "artifacts");
+  const pluginDir = join(repoRoot, "plugins/sample-plugin");
+
+  mkdirSync(join(pluginDir, "scripts"), { recursive: true });
+  mkdirSync(join(pluginDir, "rules"), { recursive: true });
+
+  initTestGitRepo(repoRoot);
+  writeFileSync(join(pluginDir, "plugin.json"), JSON.stringify({ name: "sample-plugin", version: "0.1.0" }));
+  writeFileSync(
+    join(pluginDir, "mcp_config.json"),
+    JSON.stringify({
+      mcpServers: {
+        api: { command: "node", args: ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"] }
+      }
+    })
+  );
+  writeFileSync(join(pluginDir, "rules/AGENTS.md"), "# Main rule v1\n");
+  writeFileSync(join(pluginDir, "scripts/mcp-server.mjs"), makeMockWorkerSource("main-v1", false));
+  writeFileSync(
+    join(repoRoot, "dev-hot-reload.json"),
+    JSON.stringify({
+      pluginName: "sample-plugin",
+      pluginDir: "plugins/sample-plugin",
+      sandboxName: "sample-switch-sandbox",
+      mcpServerKey: "api",
+      mcpTargetScript: "scripts/mcp-server.mjs",
+      watchAssetDirs: [".", "rules", "scripts"]
+    })
+  );
+  commitAll(repoRoot, "initial main v1");
+
+  const initSwitch = await switchHotReloadTarget({
+    repoRoot,
+    mode: "main",
+    sandboxRoot
+  });
+
+  const client = createJsonRpcStdioClient(PROXY_SCRIPT, [
+    "--target-pointer",
+    initSwitch.sandbox.activeTargetFile,
+    "--status-file",
+    initSwitch.sandbox.statusFile,
+    "--debounce-ms",
+    "25"
+  ]);
+
+  try {
+    const initRes = await client.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "2.0.0" }
+    });
+    assert.equal(initRes.result.serverInfo.version, "main-v1");
+    client.notify("notifications/initialized");
+
+    const mainCall1 = await client.request("tools/call", { name: "ping_version", arguments: {} });
+    assert.equal(mainCall1.result.content[0].text, "main-v1");
+
+    // Create parallel lane and modify its worker bundle — default main hot-reload MUST stay on main-v1
+    const lane = createLane({
+      repoRoot,
+      laneId: "issue-41-preview",
+      issueNumber: 41,
+      ownedPaths: ["plugins/sample-plugin/**"],
+      worktreeRoot: wtRoot
+    });
+
+    writeFileSync(
+      join(lane.worktreePath, "plugins/sample-plugin/scripts/mcp-server.mjs"),
+      makeMockWorkerSource("lane-41-v2", true)
+    );
+    writeFileSync(join(lane.worktreePath, "plugins/sample-plugin/rules/AGENTS.md"), "# Lane 41 rule v2\n");
+    commitAll(lane.worktreePath, "feat(#41): preview worker v2");
+
+    // Record passing npm run verify on the lane's HEAD commit
+    runHook(VERIFY_RECORDER, {
+      conversationId: "conv-41",
+      artifactDirectoryPath: artifactDir,
+      cwd: lane.worktreePath,
+      result: "Command exited with code 0.",
+      toolCall: { name: "run_command", args: { CommandLine: "npm run verify", Cwd: lane.worktreePath } }
+    });
+
+    // Wait briefly and confirm hot-reload STILL serves main-v1 (unaffected by unmerged lane!)
+    await new Promise((r) => setTimeout(r, 80));
+    const stillMain = await client.request("tools/call", { name: "ping_version", arguments: {} });
+    assert.equal(stillMain.result.content[0].text, "main-v1");
+
+    // Developer explicitly requests previewing lane issue-41-preview -> zero-restart switch + MCP notice
+    const laneSwitch = await switchHotReloadTarget({
+      repoRoot,
+      mode: "lane",
+      laneId: "issue-41-preview",
+      sandboxRoot
+    });
+    assert.match(laneSwitch.banner, /HOT-RELOAD SWITCHED TO LANE PREVIEW/);
+
+    const switchNotice = await client.waitForMatchingNotification(
+      (n) =>
+        n.method === "notifications/message" &&
+        String(n.params?.data || "").includes("Switched target") &&
+        String(n.params?.data || "").includes("lane:issue-41-preview"),
+      4000,
+      "lane preview switch notice"
+    );
+    assert.equal(switchNotice.params.level, "notice");
+
+    const laneCall = await client.request("tools/call", { name: "ping_version", arguments: {} });
+    assert.equal(laneCall.result.content[0].text, "lane-41-v2");
+    assert.match(
+      readFileSync(join(initSwitch.sandbox.pluginDir, "rules/AGENTS.md"), "utf8"),
+      /Lane 41 rule v2/
+    );
+
+    // Refuses merge without explicit developer confirmation
+    await assert.rejects(
+      () =>
+        mergeLane({
+          repoRoot,
+          laneId: "issue-41-preview",
+          confirmUserApproval: false,
+          sandboxRoot
+        }),
+      /explicit developer approval is required/
+    );
+
+    // Developer confirms merge -> merges to main, auto-switches hot-reload back to latest main & notifies
+    const merged = await mergeLane({
+      repoRoot,
+      laneId: "issue-41-preview",
+      confirmUserApproval: true,
+      method: "squash",
+      cleanup: true,
+      sandboxRoot
+    });
+    assert.equal(merged.ok, true);
+    assert.equal(merged.cleanedUp, true);
+    assert.ok(merged.mergedCommitSha);
+    assert.match(merged.hotReloadSwitch.banner, /HOT-RELOAD SWITCHED BACK TO LATEST MAIN/);
+
+    const returnNotice = await client.waitForMatchingNotification(
+      (n) =>
+        n.method === "notifications/message" &&
+        String(n.params?.data || "").includes("Switched back to main"),
+      4000,
+      "return to main notice"
+    );
+    assert.match(String(returnNotice.params.data), new RegExp(merged.mergedCommitSha.slice(0, 7)));
+
+    const hrStatus = getHotReloadStatus({ repoRoot, sandboxRoot });
+    assert.equal(hrStatus.isMain, true);
+    assert.equal(hrStatus.isLatestMain, true);
+    assert.equal(hrStatus.activeTarget.headSha, merged.mergedCommitSha);
+
+    // Proxy now serves merged latest main code without ever restarting!
+    const postMergeCall = await client.request("tools/call", { name: "ping_version", arguments: {} });
+    assert.equal(postMergeCall.result.content[0].text, "lane-41-v2");
+    assert.equal(listLanes({ repoRoot }).lanes.length, 0);
+  } finally {
+    await client.close();
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("lane-manager detects base conflicts via sync-base, prepares PR walkthrough, and merges after conflict resolution and re-verify", async () => {
+  const base = mkdtempSync(join(tmpdir(), "edk-conflict-merge-"));
+  const repoRoot = join(base, "repo");
+  const wtRoot = join(base, "worktrees");
+  const artifactDir = join(base, "artifacts");
+
+  try {
+    initTestGitRepo(repoRoot);
+    mkdirSync(join(repoRoot, "src"), { recursive: true });
+    writeFileSync(join(repoRoot, "src/shared.mjs"), "export const value = 'base';\n");
+    commitAll(repoRoot, "initial");
+
+    const lane = createLane({
+      repoRoot,
+      laneId: "issue-99-conflict",
+      issueNumber: 99,
+      ownedPaths: ["src/shared.mjs"],
+      worktreeRoot: wtRoot
+    });
+
+    // Divergent edit on lane
+    writeFileSync(join(lane.worktreePath, "src/shared.mjs"), "export const value = 'from-lane-99';\n");
+    commitAll(lane.worktreePath, "feat(#99): lane change");
+
+    // Divergent edit on main
+    writeFileSync(join(repoRoot, "src/shared.mjs"), "export const value = 'from-main';\n");
+    commitAll(repoRoot, "chore: main change");
+
+    // Unverified merge must be rejected
+    await assert.rejects(
+      () =>
+        mergeLane({
+          repoRoot,
+          laneId: "issue-99-conflict",
+          confirmUserApproval: true
+        }),
+      /no passing `npm run verify` receipt/
+    );
+
+    // sync-base must detect the exact conflict file
+    const syncRes = syncBase({ repoRoot, laneId: "issue-99-conflict", fetch: false });
+    assert.equal(syncRes.ok, false);
+    assert.equal(syncRes.hasConflicts, true);
+    assert.deepEqual(syncRes.conflictFiles, ["src/shared.mjs"]);
+
+    // Resolve conflict inside lane worktree and commit
+    writeFileSync(join(lane.worktreePath, "src/shared.mjs"), "export const value = 'resolved-main+99';\n");
+    commitAll(lane.worktreePath, "merge: resolve conflict with main");
+
+    // Record passing npm run verify on the resolved commit
+    runHook(VERIFY_RECORDER, {
+      conversationId: "conv-99",
+      artifactDirectoryPath: artifactDir,
+      cwd: lane.worktreePath,
+      result: "Command exited with code 0.",
+      toolCall: { name: "run_command", args: { CommandLine: "npm run verify", Cwd: lane.worktreePath } }
+    });
+
+    // Generate PR walkthrough body
+    const pr = preparePr({
+      repoRoot,
+      laneId: "issue-99-conflict",
+      auditSummary: "- **Verdict**: `PASS` (all Issue #99 criteria proven)"
+    });
+    assert.equal(pr.verifiedForHead, true);
+    assert.match(pr.body, /Closes #99/);
+    assert.match(pr.body, /Verified for Current HEAD\*\*: YES/);
+    assert.match(pr.body, /Verdict\*\*: `PASS`/);
+    assert.deepEqual(pr.outsideOwned, []);
+
+    // User-confirmed squash merge succeeds and cleans up
+    const merged = await mergeLane({
+      repoRoot,
+      laneId: "issue-99-conflict",
+      confirmUserApproval: true,
+      method: "squash",
+      cleanup: true
+    });
+    assert.equal(merged.ok, true);
+    assert.equal(merged.cleanedUp, true);
+    assert.equal(readFileSync(join(repoRoot, "src/shared.mjs"), "utf8"), "export const value = 'resolved-main+99';\n");
+    assert.equal(listLanes({ repoRoot }).lanes.length, 0);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("self-hosting .agents harness stays synchronized with plugin root and hot-reload-proxy stays standalone", () => {
+  const rootHooks = readFileSync(resolve(KIT_DIR, "hooks.json"), "utf8");
+  const agentsHooks = readFileSync(resolve(KIT_DIR, ".agents/hooks.json"), "utf8");
+  assert.deepEqual(
+    JSON.parse(agentsHooks),
+    JSON.parse(rootHooks.replaceAll("node ./scripts/", "node ../scripts/"))
+  );
+
+  const rootVerifier = readFileSync(resolve(KIT_DIR, "agents/verifier.md"), "utf8");
+  const agentsVerifier = readFileSync(resolve(KIT_DIR, ".agents/agents/verifier.md"), "utf8");
+  assert.equal(agentsVerifier, rootVerifier);
+
+  const skillsCfg = JSON.parse(readFileSync(resolve(KIT_DIR, ".agents/skills.json"), "utf8"));
+  assert.deepEqual(skillsCfg, { entries: [{ path: "skills" }] });
+  assert.ok(existsSync(resolve(KIT_DIR, ".agents/rules/AGENTS.md")));
+  assert.ok(existsSync(resolve(KIT_DIR, "docs/SPEC.md")));
+
+  // Verify hot-reload-proxy.mjs imports only Node built-ins (standalone sandbox copy invariant)
+  const proxySrc = readFileSync(PROXY_SCRIPT, "utf8");
+  const nonNodeImports = [...proxySrc.matchAll(/from\s+["']([^"']+)["']/g)]
+    .map((m) => m[1])
+    .filter((spec) => !spec.startsWith("node:"));
+  assert.deepEqual(nonNodeImports, []);
 });

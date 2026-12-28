@@ -1,7 +1,7 @@
 {
   "name": "evidence-dev-kit",
-  "version": "1.2.0",
-  "description": "Reusable Evidence-Driven Plugin Dev Kit and Zero-Restart Hot-Reload Engine for Google Antigravity (agy).",
+  "version": "2.0.0",
+  "description": "Reusable Multi-Agent Evidence-Driven Plugin Dev Kit and Switchable Zero-Restart Hot-Reload Engine for Google Antigravity (agy).",
   "type": "module",
   "private": false,
   "license": "MIT",
@@ -13,7 +13,9 @@
     "node": ">=20.0.0"
   },
   "scripts": {
+    "check": "node -e 'import fs from \"node:fs\"; import cp from \"node:child_process\"; for (const f of fs.readdirSync(\"scripts\")) if (f.endsWith(\".mjs\")) cp.execFileSync(process.execPath, [\"--check\", `scripts/${f}`], { stdio: \"inherit\" }); for (const j of [\"plugin.json\", \"package.json\", \"hooks.json\", \".agents/hooks.json\", \".agents/skills.json\"]) JSON.parse(fs.readFileSync(j, \"utf8\"));'",
     "test": "node --test tests/*.test.mjs",
-    "validate": "agy plugin validate . --strict"
+    "validate": "agy plugin validate . --strict",
+    "verify": "npm run check && npm test && sh -c 'if command -v agy >/dev/null 2>&1; then npm run validate; fi'"
   }
 }

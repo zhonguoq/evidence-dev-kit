@@ -1,32 +1,73 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadHotReloadConfig } from "./hot-reload-config.mjs";
-import { prepareHotReloadSandbox } from "./hot-reload-sandbox.mjs";
+import {
+  formatTargetLabel,
+  getHotReloadStatus,
+  switchHotReloadTarget
+} from "./hot-reload-target.mjs";
+import { getGitContext } from "./lane-guard.mjs";
 
-export function launchHotReloadAgy({
+export async function launchHotReloadAgy({
   repoRoot = process.cwd(),
   sandboxRoot,
   configPath,
+  laneId = null,
   agyArgs = []
 } = {}) {
-  const config = loadHotReloadConfig(repoRoot, configPath);
+  const callerGit = getGitContext(repoRoot);
+  const mainRepoRoot = callerGit ? callerGit.mainRepoRoot : resolve(repoRoot);
+  const config = loadHotReloadConfig(mainRepoRoot, configPath);
 
-  if (!existsSync(config.mcpTargetAbs) && config.buildCommand && existsSync(config.buildCommand)) {
-    console.log(`[dev:agy] Initial plugin bundle missing; building via ${config.buildCommand}...`);
-    execFileSync(process.execPath, [config.buildCommand], {
-      cwd: config.repoRoot,
-      stdio: "inherit"
+  let sandbox;
+  let activeTarget;
+  const currentStatus = getHotReloadStatus({ repoRoot: mainRepoRoot, sandboxRoot, configPath });
+
+  if (laneId) {
+    const switched = await switchHotReloadTarget({
+      repoRoot: mainRepoRoot,
+      mode: "lane",
+      laneId,
+      sandboxRoot,
+      configPath,
+      reason: `Launched agy explicitly previewing lane ${laneId}`,
+      forceRebuild: false
     });
+    sandbox = switched.sandbox;
+    activeTarget = switched.activeTarget;
+    console.log(switched.banner);
+  } else if (!currentStatus.initialized) {
+    const initialized = await switchHotReloadTarget({
+      repoRoot: mainRepoRoot,
+      mode: "main",
+      sandboxRoot,
+      configPath,
+      reason: "Initialized default hot-reload on main for agy session",
+      forceRebuild: false
+    });
+    sandbox = initialized.sandbox;
+    activeTarget = initialized.activeTarget;
+    console.log(initialized.banner);
+  } else {
+    const refreshed = await switchHotReloadTarget({
+      repoRoot: mainRepoRoot,
+      mode: currentStatus.activeTarget.mode,
+      laneId: currentStatus.activeTarget.laneId,
+      sandboxRoot,
+      configPath,
+      reason: `Attached agy session to active target (${formatTargetLabel(currentStatus.activeTarget)})`,
+      forceRebuild: false
+    });
+    sandbox = refreshed.sandbox;
+    activeTarget = refreshed.activeTarget;
+    console.log(refreshed.banner);
   }
 
-  const sandbox = prepareHotReloadSandbox({ repoRoot: config.repoRoot, sandboxRoot, configPath });
-
-  console.log(
-    `[dev:agy] Launching agy in isolated hot-reload workspace: ${sandbox.consumerWorkspace}`
-  );
+  console.log(`[dev:agy] Launching agy in isolated hot-reload workspace: ${sandbox.consumerWorkspace}`);
+  console.log(`[dev:agy] Active target : ${formatTargetLabel(activeTarget)}`);
   console.log(`[dev:agy] Tip: Keep \`npm run dev\` running in another terminal for zero-restart edits.\n`);
 
   const child = spawn("agy", agyArgs, {
@@ -43,7 +84,7 @@ export function launchHotReloadAgy({
     process.exit(code ?? 0);
   });
 
-  return { config, sandbox, child };
+  return { config, sandbox, activeTarget, child };
 }
 
 function isDirectInvocation() {
@@ -60,6 +101,7 @@ if (isDirectInvocation()) {
   let repoRoot = process.cwd();
   let configPath;
   let sandboxRoot;
+  let laneId = null;
   const agyArgs = [];
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--repo" && argv[i + 1]) {
@@ -68,9 +110,11 @@ if (isDirectInvocation()) {
       configPath = argv[++i];
     } else if (argv[i] === "--sandbox-dir" && argv[i + 1]) {
       sandboxRoot = argv[++i];
+    } else if (argv[i] === "--lane" && argv[i + 1]) {
+      laneId = argv[++i];
     } else {
       agyArgs.push(argv[i]);
     }
   }
-  launchHotReloadAgy({ repoRoot, sandboxRoot, configPath, agyArgs });
+  await launchHotReloadAgy({ repoRoot, sandboxRoot, configPath, laneId, agyArgs });
 }
