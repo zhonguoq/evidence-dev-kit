@@ -122,7 +122,7 @@ node kits/evidence-dev-kit/scripts/lane-manager.mjs hot-reload status
 | `skills/evidence-review-loop/SKILL.md` | Skill | `/evidence-review-loop` 单车道 5 阶段审查、PR 证据与合入确认闭环 |
 | `skills/parallel-lane-dev/SKILL.md` | Skill | `/parallel-lane-dev` 多 Agent 并行车道拆分、预览切换与串行合入工作流 |
 | `scripts/lane-guard.mjs` | Module | Git worktree 探测、`<git-common-dir>` 租约原子读写、Glob 所有权匹配与重叠检测 |
-| `scripts/lane-manager.mjs` | CLI / Module | 车道与热重载切换管理器（`create`/`list`/`check-overlap`/`prepare-pr`/`sync-base`/`merge`/`remove`/`hot-reload`） |
+| `scripts/lane-manager.mjs` | CLI / Module | 车道与热重载切换管理器（`create`/`list`/`check-overlap`/`verify`/`prepare-pr`/`sync-base`/`merge`/`remove`/`hot-reload`） |
 | `scripts/gate-state.mjs` | Module | 按 `(conversationId, worktreeRoot)` 分域的原子门禁状态与车道验证回执同步 |
 | `scripts/hot-reload-target.mjs` | Module | 活跃热重载目标指针读写、目标切换、最新 `main` 重建同步与显式状态横幅 |
 | `scripts/hot-reload-config.mjs` | Module | 解析并严格校验 `dev-hot-reload.json`（防路径越界/软链接逃逸/原型键） |

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -67,11 +67,28 @@ test("lane-manager verify writes HEAD SHA receipt only on genuine exit 0 and sat
 
     const gitCtx = getGitContext(lane.worktreePath);
 
-    // 1. Failing verify must return ok=false and write NO receipt
+    // 1. Failing verify (programmatic AND CLI) must exit non-zero and write NO receipt
     const failRes = verifyLane({ repoRoot, laneId: "issue-4-fixture", stdio: "pipe" });
     assert.equal(failRes.ok, false);
     assert.notEqual(failRes.exitCode, 0);
     assert.equal(readVerifyReceipt(gitCtx.lanesDir, "issue-4-fixture"), null);
+
+    const cliFail = spawnSync(
+      process.execPath,
+      [LANE_MANAGER, "verify", "--repo", repoRoot, "--lane", "issue-4-fixture", "--json"],
+      { encoding: "utf8" }
+    );
+    assert.notEqual(cliFail.status, 0);
+    assert.equal(readVerifyReceipt(gitCtx.lanesDir, "issue-4-fixture"), null);
+
+    // Bare --lane without a value must fail loudly rather than silently verifying main
+    const cliBareLane = spawnSync(
+      process.execPath,
+      [LANE_MANAGER, "verify", "--repo", repoRoot, "--lane", "--json"],
+      { encoding: "utf8" }
+    );
+    assert.notEqual(cliBareLane.status, 0);
+    assert.match(cliBareLane.stderr, /Missing value for "--lane"/);
 
     // Simulate an edit inside the lane that sets dirty state
     writeFileSync(join(lane.worktreePath, "src/flag.txt"), "pass\n");
@@ -121,7 +138,30 @@ test("lane-manager verify writes HEAD SHA receipt only on genuine exit 0 and sat
       {}
     );
 
-    // 3. A subsequent edit AFTER receipt.verifiedAt MUST re-trigger Stop Gate (no stale receipt bypass)
+    // 3. Advancing HEAD after verification (new commit) MUST invalidate receipt and re-block Stop Gate
+    writeFileSync(join(lane.worktreePath, "src/extra.txt"), "new commit\n");
+    commitAll(lane.worktreePath, "chore: unverified commit after receipt");
+    const blockedAfterNewCommit = runHook(STOP_GATE, {
+      conversationId: "conv-async",
+      artifactDirectoryPath: artifactDir,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false
+    });
+    assert.equal(blockedAfterNewCommit.decision, "continue");
+
+    // Re-verify new HEAD so Stop Gate clears again, then verify subsequent edit re-blocks
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(verifyLane({ repoRoot, laneId: "issue-4-fixture", stdio: "pipe" }).ok, true);
+    assert.deepEqual(
+      runHook(STOP_GATE, {
+        conversationId: "conv-async",
+        artifactDirectoryPath: artifactDir,
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false
+      }),
+      {}
+    );
+
     await new Promise((r) => setTimeout(r, 15));
     runHook(CHANGE_TRACKER, {
       conversationId: "conv-async",
@@ -137,43 +177,109 @@ test("lane-manager verify writes HEAD SHA receipt only on genuine exit 0 and sat
     });
     assert.equal(blockedAfterNewEdit.decision, "continue");
 
-    // 4. dev-verify-recorder recognizes genuine `node ... lane-manager.mjs verify --lane ...` and rejects spoofs
-    for (const spoofed of [
-      'echo "node scripts/lane-manager.mjs verify --lane issue-4-fixture"',
-      "node scripts/lane-manager.mjs verify --lane issue-4-fixture || true"
-    ]) {
-      runHook(VERIFY_RECORDER, {
-        conversationId: "conv-async",
-        artifactDirectoryPath: artifactDir,
-        cwd: repoRoot,
-        result: "Command exited with code 0.",
-        toolCall: { name: "run_command", args: { CommandLine: spoofed, Cwd: repoRoot } }
-      });
-      const stillBlocked = runHook(STOP_GATE, {
-        conversationId: "conv-async",
-        artifactDirectoryPath: artifactDir,
-        terminationReason: "NO_TOOL_CALL",
-        continuationActive: false
-      });
-      assert.equal(stillBlocked.decision, "continue", `Spoofed command should not clear gate: ${spoofed}`);
-    }
+    await removeLane({ repoRoot, laneId: "issue-4-fixture", force: true });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
 
+test("dev-verify-recorder blocks cross-lane receipt forgery, exit-code masking, and unresolvable --lane, while honoring quoted --lane", async () => {
+  const base = mkdtempSync(join(tmpdir(), "edk-anti-spoof-"));
+  const repoRoot = join(base, "repo");
+  const wtRoot = join(base, "worktrees");
+  const artifactDir = join(base, "artifacts");
+
+  try {
+    initGitRepo(repoRoot);
+    mkdirSync(join(repoRoot, "src"), { recursive: true });
+    writeFileSync(join(repoRoot, "src/a.txt"), "base\n");
+    commitAll(repoRoot, "init");
+
+    const brokenLane = createLane({
+      repoRoot,
+      laneId: "broken-lane",
+      ownedPaths: ["src/**"],
+      worktreeRoot: wtRoot
+    });
+
+    const lanesDir = getGitContext(repoRoot).lanesDir;
+
+    // Mark broken-lane dirty
+    runHook(CHANGE_TRACKER, {
+      conversationId: "conv-spoof",
+      artifactDirectoryPath: artifactDir,
+      cwd: brokenLane.worktreePath,
+      toolCall: { name: "edit_file", args: { Path: join(brokenLane.worktreePath, "src/a.txt") } }
+    });
+
+    // 1. Cross-lane forgery via echo + && npm run verify must NOT credit broken-lane
     runHook(VERIFY_RECORDER, {
-      conversationId: "conv-async",
+      conversationId: "conv-spoof",
       artifactDirectoryPath: artifactDir,
       cwd: repoRoot,
       result: "Command exited with code 0.",
       toolCall: {
         name: "run_command",
         args: {
-          CommandLine: "node kits/evidence-dev-kit/scripts/lane-manager.mjs verify --lane issue-4-fixture",
+          CommandLine: 'echo "lane-manager.mjs verify --lane broken-lane" && npm run verify',
           Cwd: repoRoot
         }
       }
     });
+    assert.equal(readVerifyReceipt(lanesDir, "broken-lane"), null);
+
+    // 2. Exit-code masking variants must ALL be rejected
+    for (const maskedCmd of [
+      "node scripts/lane-manager.mjs verify --lane broken-lane || true",
+      "node scripts/lane-manager.mjs verify --lane broken-lane || echo ok",
+      "node scripts/lane-manager.mjs verify --lane broken-lane; echo ok",
+      "node scripts/lane-manager.mjs verify --lane broken-lane | cat",
+      'echo "node scripts/lane-manager.mjs verify --lane broken-lane"',
+      "node scripts/lane-manager.mjs verify --lane nonexistent-lane"
+    ]) {
+      runHook(VERIFY_RECORDER, {
+        conversationId: "conv-spoof",
+        artifactDirectoryPath: artifactDir,
+        cwd: repoRoot,
+        result: "Command exited with code 0.",
+        toolCall: { name: "run_command", args: { CommandLine: maskedCmd, Cwd: repoRoot } }
+      });
+      assert.equal(
+        readVerifyReceipt(lanesDir, "broken-lane"),
+        null,
+        `Should not record receipt for spoofed/masked command: ${maskedCmd}`
+      );
+    }
+
+    // Stop Gate must STILL block broken-lane
+    assert.equal(
+      runHook(STOP_GATE, {
+        conversationId: "conv-spoof",
+        artifactDirectoryPath: artifactDir,
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false
+      }).decision,
+      "continue"
+    );
+
+    // 3. Genuine quoted `--lane "broken-lane"` succeeds and clears Stop Gate
+    runHook(VERIFY_RECORDER, {
+      conversationId: "conv-spoof",
+      artifactDirectoryPath: artifactDir,
+      cwd: repoRoot,
+      result: "Command exited with code 0.",
+      toolCall: {
+        name: "run_command",
+        args: {
+          CommandLine: 'node kits/evidence-dev-kit/scripts/lane-manager.mjs verify --lane "broken-lane"',
+          Cwd: repoRoot
+        }
+      }
+    });
+    assert.ok(readVerifyReceipt(lanesDir, "broken-lane"));
     assert.deepEqual(
       runHook(STOP_GATE, {
-        conversationId: "conv-async",
+        conversationId: "conv-spoof",
         artifactDirectoryPath: artifactDir,
         terminationReason: "NO_TOOL_CALL",
         continuationActive: false
@@ -181,7 +287,7 @@ test("lane-manager verify writes HEAD SHA receipt only on genuine exit 0 and sat
       {}
     );
 
-    await removeLane({ repoRoot, laneId: "issue-4-fixture", force: true });
+    await removeLane({ repoRoot, laneId: "broken-lane", force: true });
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

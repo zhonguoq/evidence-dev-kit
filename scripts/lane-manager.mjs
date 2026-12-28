@@ -666,7 +666,8 @@ export function verifyLane({
   const res = spawnSync(npmBin, ["run", "verify"], {
     cwd: targetWorktree,
     stdio,
-    encoding: "utf8"
+    encoding: "utf8",
+    shell: process.platform === "win32"
   });
 
   if (res.error || res.status !== 0) {
@@ -857,6 +858,9 @@ async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (cmd === "verify") {
+    if (flags.lane === true) {
+      throw new Error('Missing value for "--lane". Usage: lane-manager.mjs verify --lane <id>');
+    }
     const res = verifyLane({
       repoRoot,
       laneId: typeof flags.lane === "string" ? flags.lane : null,

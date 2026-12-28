@@ -9,6 +9,9 @@ function isSatisfiedByVerifyReceipt(state) {
   if (!state?.worktreeRoot || !existsSync(state.worktreeRoot)) {
     return false;
   }
+  if (!state.lastEditedAt) {
+    return false;
+  }
   const gitCtx = getGitContext(state.worktreeRoot);
   if (!gitCtx?.lanesDir) return false;
 
@@ -19,12 +22,15 @@ function isSatisfiedByVerifyReceipt(state) {
   const receipt = readVerifyReceipt(gitCtx.lanesDir, laneKey);
   if (!receipt?.verifiedAt) return false;
 
-  const verifiedMs = Date.parse(receipt.verifiedAt);
-  if (!Number.isFinite(verifiedMs)) return false;
+  if (gitCtx.headSha && receipt.headSha !== gitCtx.headSha) {
+    return false;
+  }
 
-  if (!state.lastEditedAt) return true;
+  const verifiedMs = Date.parse(receipt.verifiedAt);
   const editedMs = Date.parse(state.lastEditedAt);
-  if (!Number.isFinite(editedMs)) return false;
+  if (!Number.isFinite(verifiedMs) || !Number.isFinite(editedMs)) {
+    return false;
+  }
 
   return verifiedMs >= editedMs;
 }
