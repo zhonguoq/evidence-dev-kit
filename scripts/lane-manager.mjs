@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { syncLaneVerifyReceipt } from "./gate-state.mjs";
 import { DEFAULT_CONFIG_FILENAME } from "./hot-reload-config.mjs";
 import {
   formatSwitchBanner,
@@ -635,6 +636,71 @@ export async function removeLane({
   return { ok: true, laneId, removedWorktree: lane.worktreePath, hotReloadSwitch };
 }
 
+/**
+ * Genuinely runs `npm run verify` inside a lane worktree (or current repo when laneId is omitted)
+ * and persists the verified HEAD SHA receipt ONLY when the process exits cleanly with code 0.
+ * Solves async/background run_command tasks and manual terminal verification seamlessly.
+ */
+export function verifyLane({
+  repoRoot = process.cwd(),
+  laneId = null,
+  stdio = "inherit"
+} = {}) {
+  const gitCtx = requireGitContext(repoRoot);
+  let targetWorktree = gitCtx.worktreeRoot;
+  let effectiveLaneId = null;
+
+  if (laneId) {
+    const lane = readLaneManifest(gitCtx.lanesDir, laneId);
+    if (!lane) {
+      throw new Error(`Lane "${laneId}" not found.`);
+    }
+    if (!lane.worktreePath || !existsSync(lane.worktreePath)) {
+      throw new Error(`Worktree for lane "${laneId}" not found at ${lane.worktreePath}`);
+    }
+    targetWorktree = lane.worktreePath;
+    effectiveLaneId = lane.laneId;
+  }
+
+  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  const res = spawnSync(npmBin, ["run", "verify"], {
+    cwd: targetWorktree,
+    stdio,
+    encoding: "utf8",
+    shell: process.platform === "win32"
+  });
+
+  if (res.error || res.status !== 0) {
+    return {
+      ok: false,
+      laneId: effectiveLaneId,
+      worktreePath: targetWorktree,
+      exitCode: typeof res.status === "number" ? res.status : 1,
+      headSha: getGitContext(targetWorktree)?.headSha || null,
+      receipt: null,
+      error: res.error?.message || ""
+    };
+  }
+
+  const wtGit = requireGitContext(targetWorktree);
+  const verifiedAt = new Date().toISOString();
+  const receipt = syncLaneVerifyReceipt(wtGit, {
+    command: "npm run verify",
+    verifiedAt,
+    conversationId: null
+  });
+
+  return {
+    ok: true,
+    laneId: receipt?.laneId ?? effectiveLaneId,
+    worktreePath: wtGit.worktreeRoot,
+    branch: wtGit.branch,
+    headSha: wtGit.headSha,
+    exitCode: 0,
+    receipt
+  };
+}
+
 function parseFlags(argv) {
   const flags = {};
   const positionals = [];
@@ -665,6 +731,7 @@ function printHelp() {
       "  node lane-manager.mjs create --lane <id> [--issue <N>] [--base <branch>] [--own <g1,g2>] [--link-node-modules]",
       "  node lane-manager.mjs list [--json]",
       "  node lane-manager.mjs check-overlap --own <g1,g2>",
+      "  node lane-manager.mjs verify [--lane <id>] [--json]",
       "  node lane-manager.mjs prepare-pr --lane <id> [--issue <N>] [--audit-file <path>] [--submit]",
       "  node lane-manager.mjs sync-base --lane <id> [--strategy merge|rebase] [--no-fetch]",
       "  node lane-manager.mjs merge --lane <id> --confirm-user-approval [--method squash|merge|rebase] [--github] [--cleanup]",
@@ -787,6 +854,31 @@ async function runCli(argv = process.argv.slice(2)) {
     });
     console.log(JSON.stringify(res, null, 2));
     if (!res.ok) process.exit(2);
+    return;
+  }
+
+  if (cmd === "verify") {
+    if (flags.lane === true) {
+      throw new Error('Missing value for "--lane". Usage: lane-manager.mjs verify --lane <id>');
+    }
+    const res = verifyLane({
+      repoRoot,
+      laneId: typeof flags.lane === "string" ? flags.lane : null,
+      stdio: flags.json ? ["ignore", "pipe", "pipe"] : "inherit"
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      const targetLabel = res.laneId ? `lane "${res.laneId}"` : `worktree ${res.worktreePath}`;
+      console.log(
+        `[lane-manager] Verified ${targetLabel} (HEAD=${res.headSha?.slice(0, 7) || "unknown"}) and recorded receipt.`
+      );
+    } else {
+      console.error(
+        `[lane-manager] Verification failed (exit=${res.exitCode}) for ${res.worktreePath}; no receipt recorded.`
+      );
+    }
+    if (!res.ok) process.exit(res.exitCode || 1);
     return;
   }
 

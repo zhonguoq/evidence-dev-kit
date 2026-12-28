@@ -1,8 +1,39 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listDirtyGateStates } from "./gate-state.mjs";
+import { findLaneByWorktree, getGitContext, readVerifyReceipt } from "./lane-guard.mjs";
+
+function isSatisfiedByVerifyReceipt(state) {
+  if (!state?.worktreeRoot || !existsSync(state.worktreeRoot)) {
+    return false;
+  }
+  if (!state.lastEditedAt) {
+    return false;
+  }
+  const gitCtx = getGitContext(state.worktreeRoot);
+  if (!gitCtx?.lanesDir) return false;
+
+  const lane = state.laneId
+    ? { laneId: state.laneId }
+    : findLaneByWorktree(gitCtx.lanesDir, gitCtx.worktreeRoot);
+  const laneKey = lane?.laneId || "__main__";
+  const receipt = readVerifyReceipt(gitCtx.lanesDir, laneKey);
+  if (!receipt?.verifiedAt) return false;
+
+  if (gitCtx.headSha && receipt.headSha !== gitCtx.headSha) {
+    return false;
+  }
+
+  const verifiedMs = Date.parse(receipt.verifiedAt);
+  const editedMs = Date.parse(state.lastEditedAt);
+  if (!Number.isFinite(verifiedMs) || !Number.isFinite(editedMs)) {
+    return false;
+  }
+
+  return verifiedMs >= editedMs;
+}
 
 export function evaluateStopGate(payload) {
   if (payload?.continuationActive) {
@@ -12,7 +43,9 @@ export function evaluateStopGate(payload) {
     return {};
   }
 
-  const dirtyEntries = listDirtyGateStates(payload);
+  const dirtyEntries = listDirtyGateStates(payload).filter(
+    ({ state }) => !isSatisfiedByVerifyReceipt(state)
+  );
   if (dirtyEntries.length === 0) {
     return {};
   }
@@ -33,7 +66,7 @@ export function evaluateStopGate(payload) {
     decision: "continue",
     reason:
       `[evidence-dev-kit Stop Gate] Detected unverified edits (${summaries.join(" | ")}) since the last passing \`npm run verify\`. ` +
-      "Before finishing, run `npm run verify` in each modified lane/worktree (typecheck, lint, build, tests, strict plugin validate, and clean-room sandbox E2E), " +
+      "Before finishing, run `npm run verify` (or `lane-manager.mjs verify --lane <id>` for long-running/async suites) in each modified lane/worktree, " +
       "run an independent `verifier` subagent audit if behavior/security changed, and update the GitHub PR walkthrough evidence (`lane-manager.mjs prepare-pr`)."
   };
 }

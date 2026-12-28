@@ -16,8 +16,8 @@ Follow this repeatable 5-stage verification workflow for every meaningful change
 2. Confirm every behavioral change maps directly to the Issue's observable acceptance criteria and stays within the lane's `ownedPaths`.
 
 ## Stage 2: Automated Verification Pipeline (Inside Lane Worktree)
-1. Run `npm run verify` inside the lane worktree (`typecheck`, `lint`, self-contained plugin build, unit/contract/hook/MCP tests, strict `agy plugin validate --strict`, and clean-room sandbox install/test/uninstall E2E).
-2. Confirm `dev-verify-recorder.mjs` recorded a passing receipt matching the lane's current `HEAD` commit (`lane-manager.mjs list`).
+1. Run `npm run verify` inside the lane worktree — or run `node kits/evidence-dev-kit/scripts/lane-manager.mjs verify --lane <id>` (recommended for long-running suites that may run asynchronously in the background, guaranteeing the `HEAD` SHA verification receipt is recorded only on genuine exit code `0`).
+2. Confirm a passing receipt matching the lane's current `HEAD` commit is recorded (`lane-manager.mjs list`).
 3. If any test fails, fix the root cause in implementation — never weaken assertions.
 
 ## Stage 3: Independent `@verifier` Cross-Audit

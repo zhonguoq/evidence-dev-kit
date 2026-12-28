@@ -29,7 +29,7 @@ Use this workflow whenever two or more tasks run concurrently (whether via coord
 ## 2. Parallel Execution & Mechanical Isolation
 - Each worker agent works exclusively inside its assigned lane `worktreePath`:
   - `PreToolUse` (`dev-safety-gate.mjs`) automatically blocks worktree escapes, edits outside `ownedPaths`, edits to files locked by another active lane, force-pushes to `main`, and switching to `main` inside a lane worktree.
-  - `PostToolUse` & `Stop` gates isolate dirty/verified state per `(conversationId, worktreeRoot)` and write per-lane `HEAD` SHA verification receipts.
+  - `PostToolUse` & `Stop` gates isolate dirty/verified state per `(conversationId, worktreeRoot)` and write per-lane `HEAD` SHA verification receipts (use `lane-manager.mjs verify --lane <id>` for long-running/async suites so receipts persist reliably and satisfy the Stop Gate).
   - The developer's primary hot-reload session (`npm run dev` + `npm run dev:agy`) stays pinned to **`main`** so in-flight parallel work never disrupts it.
 - Each lane completes `/evidence-review-loop` Stages 1–4 (`npm run verify` → `@verifier` `PASS` → `prepare-pr --submit`).
 

@@ -26,7 +26,7 @@ This workspace is a **plugin bundle development repository**, NOT an end-user us
    - Never store API keys, cookies (`BDUSS`, `STOKEN`), or OAuth tokens in `plugin.json`, `mcp_config.json`, `hooks.json`, source files, or `.env.example`.
 
 6. **Mandatory 5-Stage Verification & Human-in-the-Loop Merge Gate**:
-   - **Stage 1 (Static & Unit/Contract)**: Run `npm run verify` inside the lane worktree (`typecheck`, `lint`, `build`, `test`, `agy plugin validate --strict`, and clean-room sandbox E2E).
+   - **Stage 1 (Static & Unit/Contract)**: Run `npm run verify` (or `kits/evidence-dev-kit/scripts/lane-manager.mjs verify --lane <id>` for long-running/async suites so the verified `HEAD` SHA receipt persists reliably) inside the lane worktree (`typecheck`, `lint`, `build`, `test`, `agy plugin validate --strict`, and clean-room sandbox E2E).
    - **Stage 2 (Independent Cross-Audit)**: Invoke the bundled read-only `verifier` subagent with `docs/SPEC.md`, Issue `#N` acceptance criteria, lane `ownedPaths`, and branch diff (`git diff main...HEAD`). Fix every concrete defect and add regression tests until `PASS`.
    - **Stage 3 (PR Walkthrough Evidence)**: If UI changed, verify desktop & mobile screenshots with zero console errors; generate/update the PR with full evidence via `lane-manager.mjs prepare-pr`.
    - **Stage 4 (User Merge Confirmation)**: **NEVER auto-merge into `main`**. Present the PR evidence (and offer zero-restart lane preview if helpful) and wait for explicit developer approval.

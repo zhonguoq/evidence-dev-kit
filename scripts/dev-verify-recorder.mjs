@@ -9,18 +9,46 @@ import {
   syncLaneVerifyReceipt,
   writeGateStateAtomic
 } from "./gate-state.mjs";
-import { findLaneByWorktree } from "./lane-guard.mjs";
+import { findLaneByWorktree, getGitContext, readLaneManifest } from "./lane-guard.mjs";
 
-const MASKED_OR_SPOOFED_PATTERN = /(?:^\s*#|\|\|\s*true\b|;\s*true\b)/i;
+const MASKED_OR_SPOOFED_PATTERN = /(?:^\s*#|\|\||;|\|(?!\|)|(?<!&)&\s*(?!&)|\n|`|\$\()/;
+const NPM_VERIFY_SEGMENT = /^npm\s+run\s+verify(?:\s|$)/;
+const LANE_VERIFY_SEGMENT = /^node\s+(?:[^\s;&|]*\/)?lane-manager\.mjs\s+verify(?:\s|$)/;
+
+function findMatchedVerifySegment(cmd) {
+  const trimmed = String(cmd || "").trim();
+  if (!trimmed || MASKED_OR_SPOOFED_PATTERN.test(trimmed)) {
+    return null;
+  }
+  // Only allow `&&` chaining so overall exit code 0 guarantees the verify segment itself exited 0
+  const segments = trimmed.split(/\s*&&\s*/);
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (LANE_VERIFY_SEGMENT.test(seg)) {
+      return { kind: "lane-manager", segment: seg };
+    }
+    if (NPM_VERIFY_SEGMENT.test(seg)) {
+      return { kind: "npm", segment: seg };
+    }
+  }
+  return null;
+}
 
 export function isGenuineVerifyCommand(cmd) {
-  const trimmed = cmd.trim();
-  if (!trimmed || MASKED_OR_SPOOFED_PATTERN.test(trimmed)) {
-    return false;
+  return Boolean(findMatchedVerifySegment(cmd));
+}
+
+function extractLaneFlagFromSegment(segment) {
+  const hasLaneFlag = /(?:^|\s)--lane(?:=|\s|$)/.test(segment);
+  if (!hasLaneFlag) {
+    return { present: false, laneId: null };
   }
-  // Split compound shell commands by && or ; and ensure at least one segment directly invokes `npm run verify`
-  const segments = trimmed.split(/\s*(?:&&|;)\s*/);
-  return segments.some((seg) => /^npm\s+run\s+verify(?:\s|$)/.test(seg.trim()));
+  const match = /(?:^|\s)--lane(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;&|"']+))/.exec(segment);
+  const raw = match ? (match[1] ?? match[2] ?? match[3] ?? "") : "";
+  if (!raw || raw.startsWith("--")) {
+    return { present: true, laneId: null };
+  }
+  return { present: true, laneId: raw };
 }
 
 export function indicatesFailureOrIncomplete(payload) {
@@ -38,11 +66,31 @@ export function indicatesFailureOrIncomplete(payload) {
 export function recordVerifyEvent(payload) {
   if (indicatesFailureOrIncomplete(payload)) return false;
   const cmd = String(payload?.toolCall?.args?.CommandLine ?? payload?.toolCall?.args?.command ?? "");
-  if (!isGenuineVerifyCommand(cmd)) {
+  const matched = findMatchedVerifySegment(cmd);
+  if (!matched) {
     return false;
   }
 
-  const gitCtx = resolvePayloadWorktreeContext(payload);
+  let gitCtx = resolvePayloadWorktreeContext(payload);
+  if (matched.kind === "lane-manager") {
+    const laneArg = extractLaneFlagFromSegment(matched.segment);
+    if (laneArg.present) {
+      // Fail closed if --lane was supplied but cannot be resolved to a valid lane worktree
+      if (!laneArg.laneId || !gitCtx?.lanesDir) {
+        return false;
+      }
+      const targetLane = readLaneManifest(gitCtx.lanesDir, laneArg.laneId);
+      if (!targetLane?.worktreePath) {
+        return false;
+      }
+      const laneGit = getGitContext(targetLane.worktreePath);
+      if (!laneGit) {
+        return false;
+      }
+      gitCtx = laneGit;
+    }
+  }
+
   const worktreeRoot = gitCtx?.worktreeRoot ?? null;
   const verifiedAt = new Date().toISOString();
 
