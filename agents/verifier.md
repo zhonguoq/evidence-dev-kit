@@ -10,7 +10,7 @@ mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox
 tools:
-  - read_file
+  - view_file
   - run_command
   - send_message
 inheritMcp: false
