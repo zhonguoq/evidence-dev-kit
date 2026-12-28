@@ -1,0 +1,19 @@
+{
+  "name": "evidence-dev-kit",
+  "version": "1.2.0",
+  "description": "Reusable Evidence-Driven Plugin Dev Kit and Zero-Restart Hot-Reload Engine for Google Antigravity (agy).",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhonguoq/evidence-dev-kit.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "validate": "agy plugin validate . --strict"
+  }
+}
