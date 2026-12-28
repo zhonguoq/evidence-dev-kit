@@ -199,6 +199,11 @@ test("manifest, components, and optional `agy plugin validate --strict` pass", (
   assert.equal(manifest.name, "evidence-dev-kit");
   assert.equal(manifest.version, "2.0.0");
   assert.equal(manifest.license, "MIT");
+  assert.ok(Array.isArray(manifest.suggestedPrompts));
+  assert.ok(
+    manifest.suggestedPrompts.length >= 1 && manifest.suggestedPrompts.length <= 3,
+    `suggestedPrompts must contain 1..3 entries for strict agy validation, got ${manifest.suggestedPrompts.length}`
+  );
   assert.ok(existsSync(resolve(KIT_DIR, "hooks.json")));
   assert.ok(existsSync(resolve(KIT_DIR, "rules/AGENTS.md")));
   assert.ok(existsSync(resolve(KIT_DIR, "agents/verifier.md")));
